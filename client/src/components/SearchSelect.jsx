@@ -45,6 +45,12 @@ export default function SearchSelect({ value, onChange, options, placeholder = '
   const inputRef = useRef(null);
   const listRef = useRef(null);
   const [listPos, setListPos] = useState(null);
+  // A list that opens right under a cursor the user hasn't actually moved
+  // still fires a mouseenter on whatever row lands there (browsers hit-test
+  // on render, not just on real pointer motion), which would otherwise
+  // silently steal the highlight from under keyboard navigation - hovered
+  // only counts once a genuine mousemove happens while the list is open.
+  const mouseActiveRef = useRef(false);
 
   const selected = options.find((o) => o.value === value);
   const q = query.trim().toLowerCase();
@@ -142,7 +148,10 @@ export default function SearchSelect({ value, onChange, options, placeholder = '
         ref={inputRef}
         type="text"
         value={open ? query : selected?.label ?? ''}
-        onFocus={() => setOpen(true)}
+        onFocus={() => {
+          mouseActiveRef.current = false;
+          setOpen(true);
+        }}
         onChange={(e) => {
           setQuery(e.target.value);
           setHighlighted(0);
@@ -158,6 +167,9 @@ export default function SearchSelect({ value, onChange, options, placeholder = '
         createPortal(
           <div
             ref={listRef}
+            onMouseMove={() => {
+              mouseActiveRef.current = true;
+            }}
             className="fixed z-50 w-max max-w-[min(20rem,90vw)] overflow-y-auto overscroll-contain rounded-lg border border-gray-200 bg-white shadow-lg"
             style={{
               top: listPos?.top ?? 0,
@@ -189,7 +201,9 @@ export default function SearchSelect({ value, onChange, options, placeholder = '
                   type="button"
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => pick(o.value)}
-                  onMouseEnter={() => setHighlighted(i)}
+                  onMouseEnter={() => {
+                    if (mouseActiveRef.current) setHighlighted(i);
+                  }}
                   className={`block w-full px-2.5 py-1.5 text-left text-sm ${i === activeIndex ? 'bg-[#1fd8c9]/15' : ''} ${
                     o.value === value ? 'font-semibold text-[#1fd8c9]' : 'text-[#0f1e54]'
                   }`}

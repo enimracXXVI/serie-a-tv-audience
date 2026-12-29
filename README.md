@@ -718,10 +718,13 @@ below it (an accordion, not a checkbox-then-separate-list). Each one shows
 over-allocate than hard-block you), just flagged in red rather than green.
 A guest already added can be edited in place (their personal-info fields
 only - the match fields a row was created with never change) via the same
-form used to add one, or removed entirely. World nations and Italian
-provinces are small, static lists bundled directly into the app; Italian
-comuni (~7,900 of them) are a much larger dataset loaded on demand only
-once this page is opened, grouped by province.
+form used to add one, or removed entirely. World nations are a small,
+static list bundled directly into the app; Italian comuni (~7,900 of them)
+are a much larger dataset loaded on demand only once this page is opened.
+Birth/residence is a single city search across the whole country - no
+separate province picker - and the matching province is filled in
+automatically from whichever comune gets picked (shown alongside it as
+"Comune (Province)").
 
 Every match's own card can download a CSV of just its own guest list - the
 column layout is competition (name, not slug), matchday-or-round, date,

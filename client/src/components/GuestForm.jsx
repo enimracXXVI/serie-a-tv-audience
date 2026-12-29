@@ -3,8 +3,7 @@ import { createPortal } from 'react-dom';
 import SearchSelect from './SearchSelect.jsx';
 import SuggestInput from './SuggestInput.jsx';
 import { WORLD_NATIONS, ITALY } from '../lib/worldNations.js';
-import { ITALIAN_PROVINCES } from '../lib/italianProvinces.js';
-import { comuniForProvince } from '../lib/italianComuni.js';
+import { fetchComuniFlat } from '../lib/italianComuni.js';
 import { isoToDDMMYYYY } from '../lib/dateFormat.js';
 import { normalizeInstagramHandle } from '../lib/instagram.js';
 
@@ -21,7 +20,6 @@ function Field({ label, className = '', children }) {
 }
 
 const NATION_OPTIONS = WORLD_NATIONS.map((n) => ({ value: n, label: n }));
-const PROVINCE_OPTIONS = ITALIAN_PROVINCES.map((p) => ({ value: p, label: p }));
 
 const BLANK = {
   firstName: '',
@@ -38,28 +36,30 @@ const BLANK = {
   email: '',
 };
 
-// Province -> comune is a genuinely large dataset (~7,900 comuni - see
-// italianComuni.js) loaded lazily on demand, so a province change re-fetches
-// (cheap after the first time - the module itself caches the parsed JSON)
-// rather than the whole list ever being held in this component's own state.
-function useComuniOptions(province) {
+// A nationwide comune search (~7,900 comuni - see italianComuni.js), loaded
+// lazily on first use rather than bundled upfront. Province is no longer
+// picked separately - it's carried alongside each comune here and derived
+// automatically once a comune is picked below. The option's `value` is
+// "comune|province" rather than the bare comune name, since a handful of
+// comune names (e.g. "Castro") exist in more than one province and the
+// bare name alone wouldn't round-trip back to a unique option.
+function useComuniOptions() {
   const [comuni, setComuni] = useState([]);
 
   useEffect(() => {
-    if (!province) {
-      setComuni([]);
-      return undefined;
-    }
     let cancelled = false;
-    comuniForProvince(province).then((list) => {
+    fetchComuniFlat().then((list) => {
       if (!cancelled) setComuni(list);
     });
     return () => {
       cancelled = true;
     };
-  }, [province]);
+  }, []);
 
-  return useMemo(() => comuni.map((c) => ({ value: c, label: c })), [comuni]);
+  return useMemo(
+    () => comuni.map(({ comune, province }) => ({ value: `${comune}|${province}`, label: `${comune} (${province})`, comune, province })),
+    [comuni]
+  );
 }
 
 // `existingGuests` is the full guest list already loaded for the page (every
@@ -229,8 +229,18 @@ export default function GuestForm({ existingGuests, guestSources, onAdd, saving,
 
   const reusable = useMemo(() => uniqueGuests(existingGuests), [existingGuests]);
 
+  const comuniOptions = useComuniOptions();
+
   function set(key, value) {
     setFields((f) => ({ ...f, [key]: value }));
+  }
+
+  // Picking a comune (see useComuniOptions above) carries its province
+  // along for free - cityKey/provinceKey are set together so the province
+  // is never a separate, editable choice.
+  function setCity(cityKey, provinceKey, compositeValue) {
+    const opt = comuniOptions.find((o) => o.value === compositeValue);
+    setFields((f) => ({ ...f, [cityKey]: opt?.comune ?? '', [provinceKey]: opt?.province ?? '' }));
   }
 
   // Picking a reuse candidate prefills every field but doesn't submit
@@ -240,9 +250,6 @@ export default function GuestForm({ existingGuests, guestSources, onAdd, saving,
   function handleReuse(g) {
     setFields(fieldsFromGuest(g));
   }
-
-  const birthComuniOptions = useComuniOptions(fields.nationOfBirth === ITALY ? fields.provinceOfBirth : null);
-  const residenceComuniOptions = useComuniOptions(fields.nationOfResidence === ITALY ? fields.provinceOfResidence : null);
 
   function handleSubmit(e) {
     e.preventDefault();
@@ -305,26 +312,13 @@ export default function GuestForm({ existingGuests, guestSources, onAdd, saving,
           <SearchSelect value={fields.nationOfBirth} onChange={(v) => set('nationOfBirth', v)} options={NATION_OPTIONS} />
         </Field>
         {fields.nationOfBirth === ITALY && (
-          <>
-            <Field label="Province of birth" className="w-52">
-              <SearchSelect
-                value={fields.provinceOfBirth}
-                onChange={(v) => {
-                  set('provinceOfBirth', v);
-                  set('cityOfBirth', '');
-                }}
-                options={PROVINCE_OPTIONS}
-              />
-            </Field>
-            <Field label="City of birth" className="w-52">
-              <SearchSelect
-                value={fields.cityOfBirth}
-                onChange={(v) => set('cityOfBirth', v)}
-                options={birthComuniOptions}
-                placeholder={birthComuniOptions.length > 0 ? 'Type to search…' : 'Pick a province first'}
-              />
-            </Field>
-          </>
+          <Field label="City of birth" className="w-64">
+            <SearchSelect
+              value={fields.cityOfBirth ? `${fields.cityOfBirth}|${fields.provinceOfBirth}` : ''}
+              onChange={(v) => setCity('cityOfBirth', 'provinceOfBirth', v)}
+              options={comuniOptions}
+            />
+          </Field>
         )}
       </div>
 
@@ -333,26 +327,13 @@ export default function GuestForm({ existingGuests, guestSources, onAdd, saving,
           <SearchSelect value={fields.nationOfResidence} onChange={(v) => set('nationOfResidence', v)} options={NATION_OPTIONS} />
         </Field>
         {fields.nationOfResidence === ITALY && (
-          <>
-            <Field label="Province of residence" className="w-52">
-              <SearchSelect
-                value={fields.provinceOfResidence}
-                onChange={(v) => {
-                  set('provinceOfResidence', v);
-                  set('cityOfResidence', '');
-                }}
-                options={PROVINCE_OPTIONS}
-              />
-            </Field>
-            <Field label="City of residence" className="w-52">
-              <SearchSelect
-                value={fields.cityOfResidence}
-                onChange={(v) => set('cityOfResidence', v)}
-                options={residenceComuniOptions}
-                placeholder={residenceComuniOptions.length > 0 ? 'Type to search…' : 'Pick a province first'}
-              />
-            </Field>
-          </>
+          <Field label="City of residence" className="w-64">
+            <SearchSelect
+              value={fields.cityOfResidence ? `${fields.cityOfResidence}|${fields.provinceOfResidence}` : ''}
+              onChange={(v) => setCity('cityOfResidence', 'provinceOfResidence', v)}
+              options={comuniOptions}
+            />
+          </Field>
         )}
       </div>
 

@@ -36,6 +36,10 @@ export default function SuggestInput({ value, onChange, suggestions, placeholder
   const inputRef = useRef(null);
   const listRef = useRef(null);
   const [listPos, setListPos] = useState(null);
+  // See SearchSelect.jsx - a list opening under a stationary cursor still
+  // fires mouseenter on whatever row lands there, which would otherwise
+  // silently steal the highlight; only a genuine mousemove arms hovering.
+  const mouseActiveRef = useRef(false);
 
   const q = value.trim().toLowerCase();
   // Memoized so its identity only changes when the filtered result actually
@@ -115,7 +119,10 @@ export default function SuggestInput({ value, onChange, suggestions, placeholder
           setOpen(true);
           setHighlighted(0);
         }}
-        onFocus={() => setOpen(true)}
+        onFocus={() => {
+          mouseActiveRef.current = false;
+          setOpen(true);
+        }}
         // A short delay, not an immediate close, so a click on one of the
         // suggestions below still registers before blur tears the list down.
         onBlur={() => setTimeout(() => setOpen(false), 150)}
@@ -127,6 +134,9 @@ export default function SuggestInput({ value, onChange, suggestions, placeholder
         createPortal(
           <div
             ref={listRef}
+            onMouseMove={() => {
+              mouseActiveRef.current = true;
+            }}
             className="fixed z-50 w-max max-w-[min(20rem,90vw)] overflow-y-auto overscroll-contain rounded-lg border border-gray-200 bg-white shadow-lg"
             style={{
               top: listPos?.top ?? 0,
@@ -143,7 +153,9 @@ export default function SuggestInput({ value, onChange, suggestions, placeholder
                 type="button"
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => pick(s)}
-                onMouseEnter={() => setHighlighted(i)}
+                onMouseEnter={() => {
+                  if (mouseActiveRef.current) setHighlighted(i);
+                }}
                 className={`block w-full px-2.5 py-1.5 text-left text-sm text-[#0f1e54] ${i === activeIndex ? 'bg-[#1fd8c9]/15' : ''}`}
               >
                 {s}
