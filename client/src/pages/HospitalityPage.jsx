@@ -3,7 +3,6 @@ import { useSearchParams } from 'react-router-dom';
 import { useSession } from '../lib/useSession.jsx';
 import { useSeasons } from '../lib/useSeasons.jsx';
 import { useTeams } from '../lib/useTeams.jsx';
-import { useClubs } from '../lib/useClubs.jsx';
 import { useFixtures } from '../lib/useFixtures.js';
 import { useCupFixtures } from '../lib/useCupFixtures.js';
 import { useCupData } from '../lib/useCupData.jsx';
@@ -12,7 +11,7 @@ import { useHospitalityGuests } from '../lib/useHospitalityGuests.jsx';
 import { SERIE_A_VALUE, competitionScope } from '../lib/competitions.js';
 import { callWithReauth } from '../lib/reauth.js';
 import { exportHospitalityGuestsCsv } from '../lib/exportHospitalityCsv.js';
-import { isoToDDMMYYYY, todayISO, excelSerialToISODate, excelSerialToTime } from '../lib/dateFormat.js';
+import { isoToDDMMYYYY, todayISO } from '../lib/dateFormat.js';
 import { instagramUrl } from '../lib/instagram.js';
 import { useConfirm } from '../lib/useConfirm.jsx';
 import Crest from '../components/Crest.jsx';
@@ -62,32 +61,6 @@ function CompetitionLogo({ src, size = 16 }) {
       <img src={src} alt="" className="max-w-[40px] object-contain" style={{ height: size }} />
     </span>
   );
-}
-
-// A guest row's matchDate/kickoffTime are copied in from the fixture at the
-// moment the guest is added, then never looked up live again - so if that
-// fixture's own date/kickoffTime cell was ever a raw Excel/Sheets serial
-// number at that exact moment (a cell hand-typed directly into the sheet
-// rather than through this app), the bad value is permanently baked into
-// this row regardless of whether the live fixture itself is fine now.
-// Caught here by checking the stored string isn't already the expected
-// "YYYY-MM-DD"/"HH:MM" shape but does look like a plausible serial, and
-// repaired the same way sheets.js's own rowToFixture would have on a clean
-// read. Bounded to a sane calendar-year range so genuinely unrelated
-// garbage in the field is left alone rather than "fixed" into a nonsense
-// date.
-function fixedMatchDate(value) {
-  if (!value || /^\d{4}-\d{2}-\d{2}$/.test(value) || !/^\d+$/.test(value)) return null;
-  const serial = Number(value);
-  if (serial < 25000 || serial > 80000) return null; // roughly year 1968-2119
-  return excelSerialToISODate(serial);
-}
-
-function fixedKickoffTime(value) {
-  if (!value || /^\d{2}:\d{2}$/.test(value) || !/^0?\.\d+$/.test(value)) return null;
-  const serial = Number(value);
-  if (!(serial >= 0 && serial < 1)) return null;
-  return excelSerialToTime(serial);
 }
 
 // European competitions (Champions/Europa/Conference League) always carry
@@ -320,14 +293,13 @@ function GuestRow({ guest, guestSources, onEdit, onDelete }) {
 function MatchGuestSection({
   fixture,
   competitions,
-  clubsBySlug,
   guestSources,
   guests,
-  allGuests,
+  people,
   session,
-  addGuest,
-  updateGuest,
-  removeGuest,
+  addGuestToMatch,
+  updateGuestPerson,
+  removeGuestFromMatch,
   isOverrideOnly,
   onRemoveOverride,
 }) {
@@ -357,32 +329,19 @@ function MatchGuestSection({
     }
   }
 
-  async function handleAdd(guestFields) {
+  async function handleAdd(personalFields, reusedGuestId) {
     setSaving(true);
     setError(null);
     try {
-      const fields = {
-        season: fixture.season,
-        // The slug (e.g. 'serie-a', a cup's own slug), not its display name
-        // - matches how cup fixtures already store `competition` (see
-        // isSerieARow) so this column stays a stable key. The CSV export
-        // resolves it back to a human name at download time.
-        competition: fixture.competition,
-        matchday: fixture.matchday || '',
-        round: fixture.round || '',
-        fixtureId: fixture.id,
-        // The slug, not the display name - same reasoning as `competition`
-        // above (a stable key, resolved back to a human name by the CSV
-        // export).
-        homeTeam: fixture.home.slug,
-        awayTeam: fixture.away.slug,
-        matchDate: fixture.date || '',
-        kickoffTime: fixture.kickoffTime || '',
-        addedBy: session.login || '',
-        createdAt: new Date().toISOString(),
-        ...guestFields,
-      };
-      await callWithReauth(session, (token) => addGuest(fields, token));
+      // addedBy/createdAt describe when/by whom this PERSON was first ever
+      // added - only set on a genuinely new guest record, never rewritten
+      // when reusing (and so updating) an existing one.
+      const withProvenance = reusedGuestId
+        ? personalFields
+        : { ...personalFields, addedBy: session.login || '', createdAt: new Date().toISOString() };
+      await callWithReauth(session, (token) =>
+        addGuestToMatch({ season: fixture.season, fixtureId: fixture.id, guestId: reusedGuestId, personalFields: withProvenance }, token)
+      );
     } catch (err) {
       setError(err.message);
     } finally {
@@ -394,7 +353,7 @@ function MatchGuestSection({
     setSaving(true);
     setError(null);
     try {
-      await callWithReauth(session, (token) => updateGuest(editingGuest.id, guestFields, token));
+      await callWithReauth(session, (token) => updateGuestPerson(editingGuest.guestId, guestFields, token));
       setEditingGuest(null);
     } catch (err) {
       setError(err.message);
@@ -407,7 +366,7 @@ function MatchGuestSection({
     if (!(await confirm(`Remove ${guest.firstName} ${guest.lastName} from this match's guest list?`))) return;
     setError(null);
     try {
-      await callWithReauth(session, (token) => removeGuest(guest.id, token));
+      await callWithReauth(session, (token) => removeGuestFromMatch(guest.id, token));
       if (editingGuest?.id === guest.id) setEditingGuest(null);
     } catch (err) {
       setError(err.message);
@@ -416,7 +375,7 @@ function MatchGuestSection({
 
   function handleExport() {
     const safeName = `${fixture.home.slug}-vs-${fixture.away.slug}-${fixture.date || 'tbd'}`;
-    exportHospitalityGuestsCsv(guests, `${safeName}.csv`, competitions, clubsBySlug);
+    exportHospitalityGuestsCsv(guests, `${safeName}.csv`, fixture, competitions);
   }
 
   return (
@@ -485,7 +444,7 @@ function MatchGuestSection({
         )}
         {error && <p className="text-xs font-semibold text-red-500">{error}</p>}
         <GuestForm
-          existingGuests={allGuests}
+          existingGuests={people}
           guestSources={guestSources}
           onAdd={handleAdd}
           saving={saving}
@@ -502,7 +461,6 @@ export default function HospitalityPage() {
   const session = useSession();
   const { currentSeason } = useSeasons();
   const { teams } = useTeams();
-  const { bySlug: clubsBySlug, byName: clubsByName } = useClubs();
   const { competitions } = useCupData();
   const { guestSources } = useGuestSources();
   const { fixtures: serieAFixtures, loading: serieALoading, updateFixture: updateSerieAFixture } = useFixtures([], teams);
@@ -513,120 +471,39 @@ export default function HospitalityPage() {
   } = useCupFixtures(currentSeason);
   const {
     guests,
+    people,
     loading: guestsLoading,
     error: guestsError,
-    addGuest,
-    updateGuest,
-    batchUpdateGuests,
-    fixColumnFormats,
-    refetch: refetchGuests,
-    removeGuest,
+    needsMigration,
+    addGuestToMatch,
+    updateGuestPerson,
+    removeGuestFromMatch,
+    migrate,
   } = useHospitalityGuests();
 
-  // Two independent kinds of bad legacy data a guest row can be stuck with,
-  // from before each was fixed at the source: homeTeam/awayTeam holding a
-  // display name instead of a slug (resolved back via clubsByName, the same
-  // way a fixture's own home/away cell resolves either shape - see
-  // resolveClub in teams.js), and matchDate/kickoffTime holding a raw
-  // Excel/Sheets serial number instead of "YYYY-MM-DD"/"HH:MM" text (see
-  // fixedMatchDate/fixedKickoffTime above). Each field is fixed
-  // independently - a row needing only one of the two still gets listed and
-  // repaired, nothing waits on the other one also being fixable. A field
-  // that can't be resolved (an unknown club name, a number outside any
-  // sane date range) is left alone rather than guessed at.
-  const legacyFixes = useMemo(() => {
-    if (clubsBySlug.size === 0) return [];
-    return guests
-      .map((g) => {
-        const fields = {};
-        if (!clubsBySlug.has(g.homeTeam)) {
-          const resolved = clubsByName.get(g.homeTeam)?.slug;
-          if (resolved) fields.homeTeam = resolved;
-        }
-        if (!clubsBySlug.has(g.awayTeam)) {
-          const resolved = clubsByName.get(g.awayTeam)?.slug;
-          if (resolved) fields.awayTeam = resolved;
-        }
-        const matchDate = fixedMatchDate(g.matchDate);
-        if (matchDate) fields.matchDate = matchDate;
-        const kickoffTime = fixedKickoffTime(g.kickoffTime);
-        if (kickoffTime) fields.kickoffTime = kickoffTime;
-        return Object.keys(fields).length > 0 ? { id: g.id, fields } : null;
-      })
-      .filter(Boolean);
-  }, [guests, clubsBySlug, clubsByName]);
-  const [fixingLegacyRows, setFixingLegacyRows] = useState(false);
-  const [legacyFixError, setLegacyFixError] = useState(null);
-  const [legacyConfirm, legacyConfirmDialog] = useConfirm();
+  const [migrating, setMigrating] = useState(false);
+  const [migrationResult, setMigrationResult] = useState(null);
+  const [migrationError, setMigrationError] = useState(null);
+  const [migrationConfirm, migrationConfirmDialog] = useConfirm();
 
-  async function handleFixLegacyRows() {
+  async function handleMigrate() {
     if (
-      !(await legacyConfirm(
-        `Fix ${legacyFixes.length} old guest row${legacyFixes.length === 1 ? '' : 's'} with stale internal data (the club stored by name instead of its slug, and/or the match's date or kickoff time stored as a raw spreadsheet number)? This only changes how the row is keyed/read internally - nothing a guest or export sees changes.`
+      !(await migrationConfirm(
+        'Rebuild the hospitality guest-list schema? This creates a "guests" tab (one row per real person) and rewrites hospitalityGuests down to just a reference to it - a one-time, one-way change to the live sheet. Make sure you\'ve duplicated the spreadsheet first if you want a way back.'
       ))
     ) {
       return;
     }
-    setFixingLegacyRows(true);
-    setLegacyFixError(null);
-    // Two separate problems compounded here. (1) One request per row (even
-    // paced out) reliably tripped Sheets' own per-minute write quota
-    // partway through a batch this size - fixed by sending the whole batch
-    // as CHUNK_SIZE-sized groups, each ONE Sheets request covering every
-    // row in it. (2) matchDate/kickoffTime's columns carry an inherited
-    // Date/Time number format that silently re-coerces any RAW text write
-    // of those two fields straight back into a numeric serial, no matter
-    // how many times or how carefully it's rewritten - every row looked
-    // "fixed" (write didn't throw, no missing column header) and then
-    // reverted on the next read, because the value itself never actually
-    // became text. fixColumnFormats sets both columns to Plain text first
-    // (idempotent, and this also protects every future row the normal "add
-    // guest" flow writes, not just this batch) so the value write right
-    // after it has something to actually stick to. Either way, re-reads the
-    // tab afterwards to check what's actually sitting in the sheet rather
-    // than trusting the write calls' own say-so.
-    const CHUNK_SIZE = 200;
-    const updates = legacyFixes.map(({ id, fields }) => ({ id, fields }));
-    const allResults = [];
-    const chunkErrors = [];
+    setMigrating(true);
+    setMigrationError(null);
     try {
-      await callWithReauth(session, (token) => fixColumnFormats(['matchDate', 'kickoffTime'], token));
+      const result = await callWithReauth(session, (token) => migrate(token));
+      setMigrationResult(result);
     } catch (err) {
-      chunkErrors.push(err.message);
+      setMigrationError(err.message);
+    } finally {
+      setMigrating(false);
     }
-    for (let i = 0; i < updates.length; i += CHUNK_SIZE) {
-      const chunk = updates.slice(i, i + CHUNK_SIZE);
-      try {
-        const results = await callWithReauth(session, (token) => batchUpdateGuests(chunk, token));
-        allResults.push(...results);
-      } catch (err) {
-        chunkErrors.push(err.message);
-      }
-    }
-    let freshGuests = guests;
-    try {
-      freshGuests = await refetchGuests();
-    } catch {
-      // Fall back to pre-fetch verification below using current local
-      // state - worse than nothing only if a write silently failed AND
-      // the refetch itself failed, in which case the row stays flagged
-      // next render anyway.
-    }
-    const freshById = new Map(freshGuests.map((g) => [g.id, g]));
-    const stillBroken = updates.filter(({ id, fields }) => {
-      const fresh = freshById.get(id);
-      if (!fresh) return true;
-      return Object.entries(fields).some(([key, value]) => fresh[key] !== value);
-    });
-    const verifiedFixed = updates.length - stillBroken.length;
-    if (stillBroken.length > 0) {
-      const missingSample = [...new Set(allResults.flatMap((r) => r.missingFields ?? []))].slice(0, 3).join(', ');
-      const parts = [`Verified against the sheet: ${verifiedFixed} of ${updates.length} actually fixed, ${stillBroken.length} still wrong`];
-      if (missingSample) parts.push(`no column header in "hospitalityGuests" for: ${missingSample}`);
-      if (chunkErrors.length > 0) parts.push([...new Set(chunkErrors)].slice(0, 2).join('; '));
-      setLegacyFixError(`${parts.join(' - ')}. Press "Fix now" again to retry.`);
-    }
-    setFixingLegacyRows(false);
   }
 
   // Every competition merged into one flat list, each fixture tagged with
@@ -807,14 +684,13 @@ export default function HospitalityPage() {
           <MatchGuestSection
             fixture={f}
             competitions={competitions}
-            clubsBySlug={clubsBySlug}
             guestSources={guestSources}
             guests={fixtureGuests}
-            allGuests={guests}
+            people={people}
             session={session}
-            addGuest={addGuest}
-            updateGuest={updateGuest}
-            removeGuest={removeGuest}
+            addGuestToMatch={addGuestToMatch}
+            updateGuestPerson={updateGuestPerson}
+            removeGuestFromMatch={removeGuestFromMatch}
             isOverrideOnly={isOverrideOnly}
             onRemoveOverride={() => handleDisableOverride(f)}
           />
@@ -910,6 +786,36 @@ export default function HospitalityPage() {
 
   const loading = serieALoading || cupLoading || guestsLoading;
 
+  // Blocks the normal page entirely rather than rendering it against data
+  // it no longer understands - every guest-rendering path below assumes
+  // the normalized (guests + a plain hospitalityGuests join row) schema,
+  // which simply isn't there yet on an old, not-yet-migrated sheet.
+  if (!loading && needsMigration && !migrationResult) {
+    return (
+      <div className="flex min-h-screen items-center justify-center px-6">
+        <div className="max-w-lg rounded-2xl bg-white/5 p-6 text-center">
+          {migrationConfirmDialog}
+          <h1 className="text-lg font-black text-white">Hospitality guest data needs a one-time rebuild</h1>
+          <p className="mt-2 text-sm text-white/70">
+            This sheet still stores every guest's personal data copied onto every match row. Rebuilding it creates a{' '}
+            <code className="rounded bg-white/10 px-1">guests</code> tab (one row per real person) and rewrites{' '}
+            <code className="rounded bg-white/10 px-1">hospitalityGuests</code> down to just a reference to it - a
+            one-time, one-way change to the live sheet. Duplicate the spreadsheet first if you want a way back.
+          </p>
+          {migrationError && <p className="mt-3 text-xs font-semibold text-red-300">{migrationError}</p>}
+          <button
+            type="button"
+            onClick={handleMigrate}
+            disabled={migrating}
+            className="mt-4 rounded-full bg-[#1fd8c9] px-4 py-2 text-xs font-bold text-[#0f1e54] hover:brightness-95 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {migrating ? 'Rebuilding…' : 'Rebuild now'}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen">
       <header className="sticky top-0 z-40 border-b border-white/10 bg-gradient-to-br from-[#0a1440] to-[#16297a] px-6 py-3">
@@ -924,30 +830,14 @@ export default function HospitalityPage() {
           <p className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-xs text-red-200">{guestsError}</p>
         )}
 
-        {/* Self-hiding one-off - once every legacy row's been fixed this
-            never has anything to show again, so it doesn't linger as a
-            permanent fixture of the page. */}
-        {legacyFixes.length > 0 && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-400/30 bg-amber-400/10 px-4 py-2.5 text-xs text-amber-100">
-            <span>
-              {legacyFixes.length} guest row{legacyFixes.length === 1 ? '' : 's'} still store stale internal data (club
-              by name instead of slug, and/or a raw spreadsheet number for the date/kickoff) from before this was
-              fixed.
-            </span>
-            <button
-              type="button"
-              onClick={handleFixLegacyRows}
-              disabled={fixingLegacyRows}
-              className="shrink-0 rounded-full bg-amber-400/90 px-3 py-1 font-bold text-[#0f1e54] hover:bg-amber-400 disabled:opacity-50"
-            >
-              {fixingLegacyRows ? 'Fixing…' : 'Fix now'}
-            </button>
-          </div>
+        {/* Self-hiding - only shown right after the rebuild above actually
+            ran this session, never again afterward. */}
+        {migrationResult && (
+          <p className="rounded-lg border border-emerald-400/30 bg-emerald-400/10 px-4 py-2.5 text-xs text-emerald-200">
+            Rebuilt: {migrationResult.guestsCreated} distinct guest{migrationResult.guestsCreated === 1 ? '' : 's'}{' '}
+            created from {migrationResult.rowsMigrated} match row{migrationResult.rowsMigrated === 1 ? '' : 's'}.
+          </p>
         )}
-        {legacyFixError && (
-          <p className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-xs text-red-200">{legacyFixError}</p>
-        )}
-        {legacyConfirmDialog}
 
         <div className="flex flex-wrap items-center justify-between gap-3">
           {competitionPills.length > 1 ? (

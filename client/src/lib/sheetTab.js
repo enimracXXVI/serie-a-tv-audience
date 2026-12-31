@@ -18,19 +18,6 @@ export function createSheetTabClient({
   numericFields = [],
   booleanFields = [],
   imageFormulaFields = [],
-  // A field whose value can look like a date/number (an ISO date, a plain
-  // decimal) needs to go in as a formula, not a literal - valueInputOption
-  // RAW is documented to store a value "as-is", but empirically Sheets
-  // still re-interprets a RAW-submitted date/time-shaped STRING back into
-  // a numeric serial (confirmed directly against this spreadsheet: a
-  // freshly-written "2026-11-16" came back with userEnteredValue.numberValue
-  // set, i.e. Sheets itself decided it was a number, not RAW honoring the
-  // literal string). A quoted formula's result type is unambiguous - Sheets
-  // can't reinterpret the STRING RESULT of `="2026-11-16"` as a date the
-  // way it reinterprets a literal value - so a field listed here is always
-  // written as that formula via USER_ENTERED instead, the same trick
-  // already used for imageFormulaFields.
-  textFormulaFields = [],
   // A tab keyed by a natural key (slug, label, ...) can still carry its own
   // separate bookkeeping "id" column for the user's own reference (see
   // README) - set this to that column's name (almost always 'id') to have a
@@ -42,7 +29,6 @@ export function createSheetTabClient({
   const NUMERIC_FIELDS = new Set(numericFields);
   const BOOLEAN_FIELDS = new Set(booleanFields);
   const IMAGE_FORMULA_FIELDS = new Set(imageFormulaFields);
-  const TEXT_FORMULA_FIELDS = new Set(textFormulaFields);
   // Unbounded column width - a fixed column-letter cap silently truncates
   // the header read once a tab grows past that column (see fetchFixtures in
   // sheets.js, which hit exactly this with a 34+ column fixtures tab).
@@ -70,13 +56,6 @@ export function createSheetTabClient({
     const match = trimmed.match(/^=image\(\s*"([^"]*)"/i);
     if (match) return match[1] || null;
     return trimmed || null;
-  }
-
-  // The formula result is the literal text between the quotes, exactly as
-  // UNFORMATTED_VALUE would hand back a plain string cell - no second
-  // FORMULA-mode read needed on read-back, unlike imageFormulaFields.
-  function textFormula(value) {
-    return `="${String(value).replace(/"/g, '""')}"`;
   }
 
   function rowToItem(row, headerIndex) {
@@ -181,8 +160,6 @@ export function createSheetTabClient({
         const url = fields[field];
         const value = url ? `=IMAGE("${String(url).replace(/"/g, '""')}")` : '';
         formulaData.push({ range, majorDimension: 'ROWS', values: [[value]] });
-      } else if (TEXT_FORMULA_FIELDS.has(field) && fields[field]) {
-        formulaData.push({ range, majorDimension: 'ROWS', values: [[textFormula(fields[field])]] });
       } else {
         rawData.push({ range, majorDimension: 'ROWS', values: [[fields[field] ?? '']] });
       }
@@ -237,48 +214,6 @@ export function createSheetTabClient({
     return { results };
   }
 
-  // A column can carry an inherited Date/Time number format (from however
-  // its very first rows were created) that keeps re-coercing any later RAW
-  // write of a clean "YYYY-MM-DD"/"HH:MM" string right back into a numeric
-  // serial, no matter how many times it's rewritten - valueInputOption=RAW
-  // stops Sheets parsing a value as a formula or locale-specific number, but
-  // does NOT stop an already-date/time-formatted cell reinterpreting a
-  // date/time-shaped string the same way typing it into that cell by hand
-  // would. The fix has to be structural (the column's own format), not
-  // another value write - this sets it to Plain text once, after which a
-  // RAW string actually sticks as text. Idempotent: safe to call every time,
-  // covers the whole column from row 2 to the end of the sheet (so it also
-  // protects rows added after this runs, not just existing ones).
-  async function forceTextColumns(fields, accessToken) {
-    if (!headerIndexCache) {
-      throw new Error(`"${sheetName}" data has not loaded yet - reload the page and try again.`);
-    }
-    const sheetId = await getSheetId(sheetName, accessToken);
-    const requests = fields
-      .filter((field) => headerIndexCache[field] !== undefined)
-      .map((field) => ({
-        repeatCell: {
-          range: {
-            sheetId,
-            startRowIndex: 1,
-            startColumnIndex: headerIndexCache[field],
-            endColumnIndex: headerIndexCache[field] + 1,
-          },
-          cell: { userEnteredFormat: { numberFormat: { type: 'TEXT' } } },
-          fields: 'userEnteredFormat.numberFormat',
-        },
-      }));
-    if (requests.length === 0) return;
-    const url = `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}:batchUpdate`;
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ requests }),
-    });
-    if (res.status === 401 || res.status === 403) throw new Error('UNAUTHENTICATED');
-    if (!res.ok) throw new Error(`Failed to set column formatting on the "${sheetName}" tab`);
-  }
-
   async function appendRow(fields, accessToken) {
     // A fresh read right before appending, both to get an accurate header
     // index/next id and so two near-simultaneous creates don't reuse the
@@ -318,14 +253,6 @@ export function createSheetTabClient({
     const maxIdx = Math.max(...Object.values(headerIndexCache));
     const row = new Array(maxIdx + 1).fill('');
     const missing = [];
-    // A text-formula field is left blank in this row and written in a
-    // separate, surgical follow-up call below instead of inline here -
-    // append only supports one valueInputOption for the WHOLE row, and
-    // switching that to USER_ENTERED for every field (rather than just
-    // image-formula ones, as before) would let a leading "=" in any other
-    // field - a name, a handle, an email - get evaluated as a real formula
-    // instead of staying literal text.
-    const textFormulaFollowUps = {};
     for (const [key, value] of Object.entries(allFields)) {
       const idx = headerIndexCache[key];
       if (idx === undefined) {
@@ -334,8 +261,6 @@ export function createSheetTabClient({
       }
       if (IMAGE_FORMULA_FIELDS.has(key)) {
         row[idx] = value ? `=IMAGE("${String(value).replace(/"/g, '""')}")` : '';
-      } else if (TEXT_FORMULA_FIELDS.has(key) && value) {
-        textFormulaFollowUps[key] = value;
       } else {
         row[idx] = value ?? '';
       }
@@ -368,12 +293,55 @@ export function createSheetTabClient({
     const newRowNumber = current.length + 2;
     rowIndexCache[allFields[idField]] = newRowNumber;
 
-    if (Object.keys(textFormulaFollowUps).length > 0) {
-      const { formulaData } = buildWriteBatches(newRowNumber, textFormulaFollowUps);
-      await postBatchUpdate('USER_ENTERED', formulaData, accessToken);
-    }
-
     return { id: allFields[idField], item: allFields };
+  }
+
+  // Same job as appendRow, but inserts many brand-new rows in ONE Sheets
+  // request instead of one append call per row - needed to bulk-load a
+  // large batch (a one-time data migration) without the per-minute write
+  // quota a request-per-row loop reliably trips (see updateRows above for
+  // the same reasoning).
+  async function appendRows(fieldsList, accessToken) {
+    if (fieldsList.length === 0) return { items: [] };
+    const current = await fetchAll();
+    let nextId = autoIncrementId ? current.reduce((max, r) => Math.max(max, Number(r[idField]) || 0), 0) + 1 : null;
+    const maxIdx = Math.max(...Object.values(headerIndexCache));
+    const missing = new Set();
+    const items = [];
+    const rows = fieldsList.map((fields) => {
+      let allFields = fields;
+      if (autoIncrementId) {
+        allFields = { ...fields, [idField]: nextId };
+        nextId += 1;
+      }
+      const row = new Array(maxIdx + 1).fill('');
+      for (const [key, value] of Object.entries(allFields)) {
+        const idx = headerIndexCache[key];
+        if (idx === undefined) {
+          missing.add(key);
+          continue;
+        }
+        row[idx] = IMAGE_FORMULA_FIELDS.has(key) && value ? `=IMAGE("${String(value).replace(/"/g, '""')}")` : value ?? '';
+      }
+      items.push(allFields);
+      return row;
+    });
+
+    const valueInputOption = imageFormulaFields.length > 0 ? 'USER_ENTERED' : 'RAW';
+    const url = `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/values/${encodeURIComponent(
+      `${sheetName}!A1`
+    )}:append?valueInputOption=${valueInputOption}&insertDataOption=INSERT_ROWS`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ range: `${sheetName}!A1`, majorDimension: 'ROWS', values: rows }),
+    });
+    if (res.status === 401 || res.status === 403) throw new Error('UNAUTHENTICATED');
+    if (!res.ok) throw new Error(`Failed to add new rows to the "${sheetName}" tab`);
+    if (missing.size > 0) {
+      throw new Error(`Added, but the "${sheetName}" tab has no column header for: ${[...missing].join(', ')}.`);
+    }
+    return { items };
   }
 
   // Actually removes the sheet row (rather than just clearing its cells) -
@@ -404,5 +372,5 @@ export function createSheetTabClient({
     return fetchAll();
   }
 
-  return { fetchAll, updateRow, updateRows, forceTextColumns, appendRow, deleteRow };
+  return { fetchAll, updateRow, updateRows, appendRow, appendRows, deleteRow };
 }

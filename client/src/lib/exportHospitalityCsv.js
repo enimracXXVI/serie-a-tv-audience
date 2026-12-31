@@ -19,35 +19,34 @@ const COLUMNS = [
   { key: 'provinceOfResidence', label: 'Province of residence' },
 ];
 
-// Guest rows store the competition as its slug, same as cup fixtures (see
-// HospitalityPage) - the CSV is meant to be forwarded outside the app, so it
-// needs the human name instead.
+// Cup fixtures store the competition as its slug, same convention as
+// everywhere else (see HospitalityPage) - the CSV is meant to be forwarded
+// outside the app, so it needs the human name instead.
 export function competitionNameForSlug(slug, competitions) {
   if (slug === SERIE_A_VALUE) return 'Serie A';
   return competitions.find((c) => c.slug === slug)?.name ?? slug;
 }
 
-// Same idea for homeTeam/awayTeam - guest rows store each club's own slug
-// (see HospitalityPage), not its display name, so this resolves it back for
-// the download. Falls back to the raw value for a slug that isn't in the
-// clubs list at all (shouldn't happen, but better than a blank cell).
-export function teamNameForSlug(slug, clubsBySlug) {
-  return clubsBySlug.get(slug)?.name ?? slug;
-}
-
-function toRow(guest, competitions, clubsBySlug) {
+// Match details (competition, matchday/round, date, kickoff, home v away)
+// come from the fixture directly, not from the guest row - every guest in
+// one of these CSVs is for the SAME match (see MatchGuestSection), and a
+// hospitalityGuests row no longer carries its own copy of any of this (see
+// README) - it's looked up live via (season, fixtureId) instead. fixture.
+// home/away are already-enriched team objects (see useFixtures/
+// useCupFixtures), so their `.name` needs no further slug lookup.
+function toRow(guest, fixture, competitions) {
   return {
-    competition: competitionNameForSlug(guest.competition, competitions),
-    matchdayOrRound: guest.matchday || guest.round || '',
+    competition: competitionNameForSlug(fixture.competition, competitions),
+    matchdayOrRound: fixture.matchday || fixture.round || '',
     // Day-first (DD/MM/YYYY), not the ISO order the sheet stores - matches
     // every day-first site this data gets copy-pasted into. Also wrapped in
     // csvText: Excel/Sheets still auto-detect a bare date/time-shaped CSV
     // field on import and reformat the cell to its own serial number -
     // sometimes landing on "General" format afterwards, which then displays
     // as a raw decimal instead of a readable date/time.
-    date: csvText(isoToDDMMYYYY(guest.matchDate)),
-    kickoff: csvText(guest.kickoffTime),
-    match: `${teamNameForSlug(guest.homeTeam, clubsBySlug)} v ${teamNameForSlug(guest.awayTeam, clubsBySlug)}`,
+    date: csvText(isoToDDMMYYYY(fixture.date)),
+    kickoff: csvText(fixture.kickoffTime),
+    match: `${fixture.home.name} v ${fixture.away.name}`,
     firstName: guest.firstName,
     lastName: guest.lastName,
     dob: csvText(isoToDDMMYYYY(guest.dateOfBirth)),
@@ -60,10 +59,9 @@ function toRow(guest, competitions, clubsBySlug) {
   };
 }
 
-// One row per guest-per-match already (see hospitalityGuests.js) - only a
-// per-row slug-to-name resolution is needed before handing off to toCSV.
-// Source/Instagram handle/email are tracked in the app and shown on-screen
-// (see GuestRow) but deliberately left out of this download.
-export function exportHospitalityGuestsCsv(guests, filename, competitions, clubsBySlug) {
-  downloadCSV(toCSV(COLUMNS, guests.map((g) => toRow(g, competitions, clubsBySlug))), filename);
+// One row per guest-per-match already (see hospitalityGuests.js). Source/
+// Instagram handle/email are tracked in the app and shown on-screen (see
+// GuestRow) but deliberately left out of this download.
+export function exportHospitalityGuestsCsv(guests, filename, fixture, competitions) {
+  downloadCSV(toCSV(COLUMNS, guests.map((g) => toRow(g, fixture, competitions))), filename);
 }

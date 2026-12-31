@@ -20,6 +20,7 @@ function Field({ label, className = '', children }) {
 }
 
 const NATION_OPTIONS = WORLD_NATIONS.map((n) => ({ value: n, label: n }));
+const IDENTITY_FIELDS = new Set(['firstName', 'lastName', 'dateOfBirth']);
 
 const BLANK = {
   firstName: '',
@@ -62,17 +63,11 @@ function useComuniOptions() {
   );
 }
 
-// `existingGuests` is the full guest list already loaded for the page (every
-// match, every fixture) - deduped here by name+DOB so "reuse" offers each
-// real person once regardless of how many matches they've already been
-// added to.
-function uniqueGuests(existingGuests) {
-  const seen = new Map();
-  for (const g of existingGuests) {
-    const key = `${g.firstName}|${g.lastName}|${g.dateOfBirth}`;
-    if (!seen.has(key)) seen.set(key, g);
-  }
-  return [...seen.values()].sort((a, b) => `${a.lastName} ${a.firstName}`.localeCompare(`${b.lastName} ${b.firstName}`));
+// `existingGuests` is the `guests` tab itself - each real person already
+// appears exactly once there (see useHospitalityGuests.jsx), so "reuse"
+// just needs a stable sort, no dedup step of its own.
+function sortedGuests(existingGuests) {
+  return [...existingGuests].sort((a, b) => `${a.lastName} ${a.firstName}`.localeCompare(`${b.lastName} ${b.firstName}`));
 }
 
 // A plain search box with its match list portaled to <body> (same approach
@@ -207,6 +202,11 @@ export default function GuestForm({ existingGuests, guestSources, onAdd, saving,
   const isEditing = Boolean(editingGuest);
   const [fields, setFields] = useState(() => (editingGuest ? fieldsFromGuest(editingGuest) : BLANK));
   const [error, setError] = useState(null);
+  // Set by picking a reuse candidate below - carried through to onAdd so
+  // the caller updates that same person's shared record (see
+  // useHospitalityGuests.jsx's addGuestToMatch) instead of creating a
+  // duplicate one, even if the fields get edited after picking them.
+  const [reusedGuestId, setReusedGuestId] = useState(null);
 
   const sourceOptions = useMemo(() => guestSources.map((s) => ({ value: s.slug, label: s.name })), [guestSources]);
   const selectedSource = guestSources.find((s) => s.slug === fields.source);
@@ -224,14 +224,23 @@ export default function GuestForm({ existingGuests, guestSources, onAdd, saving,
 
   useEffect(() => {
     setFields(editingGuest ? fieldsFromGuest(editingGuest) : BLANK);
+    setReusedGuestId(null);
     setError(null);
   }, [editingGuest]);
 
-  const reusable = useMemo(() => uniqueGuests(existingGuests), [existingGuests]);
+  const reusable = useMemo(() => sortedGuests(existingGuests), [existingGuests]);
 
   const comuniOptions = useComuniOptions();
 
+  // Editing firstName/lastName/dateOfBirth after a reuse pick means this is
+  // actually a different person than the one just picked (a typo'd wrong
+  // selection, or starting fresh after all) - detach from that guestId so
+  // submitting creates a new person instead of overwriting theirs. Editing
+  // any OTHER field (email, city, source...) after a reuse pick is a
+  // correction to that SAME person and stays attached on purpose - see
+  // addGuestToMatch in useHospitalityGuests.jsx.
   function set(key, value) {
+    if (reusedGuestId && IDENTITY_FIELDS.has(key)) setReusedGuestId(null);
     setFields((f) => ({ ...f, [key]: value }));
   }
 
@@ -249,6 +258,7 @@ export default function GuestForm({ existingGuests, guestSources, onAdd, saving,
   // actually mean it to.
   function handleReuse(g) {
     setFields(fieldsFromGuest(g));
+    setReusedGuestId(g.id);
   }
 
   function handleSubmit(e) {
@@ -283,8 +293,9 @@ export default function GuestForm({ existingGuests, guestSources, onAdd, saving,
       onSaveEdit(payload);
       return;
     }
-    onAdd(payload);
+    onAdd(payload, reusedGuestId);
     setFields(BLANK);
+    setReusedGuestId(null);
   }
 
   return (

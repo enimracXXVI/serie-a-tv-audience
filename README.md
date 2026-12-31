@@ -545,12 +545,33 @@ from everything else in this app since it holds real personal data (name,
 date of birth, nationality, place of birth/residence), not sponsorship or
 audience figures.
 
-Add a `hospitalityGuests` tab (doesn't exist in the seeded sheet - add it
-yourself) with header row: `id`, `season`, `competition`, `matchday`,
-`round`, `fixtureId`, `homeTeam`, `awayTeam`, `matchDate`, `kickoffTime`,
-`firstName`, `lastName`, `dateOfBirth`, `nationOfBirth`, `provinceOfBirth`,
-`cityOfBirth`, `nationOfResidence`, `provinceOfResidence`, `cityOfResidence`,
-`source`, `instagramHandle`, `email`, `addedBy`, `createdAt`.
+Two tabs back this, normalized the way a relational schema would be rather
+than one wide denormalized tab:
+
+- `guests` (doesn't exist in the seeded sheet - add it yourself) with
+  header row: `id`, `firstName`, `lastName`, `dateOfBirth`, `nationOfBirth`,
+  `provinceOfBirth`, `cityOfBirth`, `nationOfResidence`,
+  `provinceOfResidence`, `cityOfResidence`, `source`, `instagramHandle`,
+  `email`, `addedBy`, `createdAt` - one row per **real person**, however
+  many matches they're on the guest list for.
+- `hospitalityGuests` (also new) with header row: `id`, `guestId`,
+  `season`, `fixtureId` - one row per guest **per match**, just a plain
+  join row pointing at the person's own `guests` row. Everything about the
+  match itself (competition, matchday/round, home/away, date, kickoff) is
+  looked up live from the fixture via `(season, fixtureId)` rather than
+  copied onto this row - `fixtureId` alone isn't globally unique across
+  seasons (each season's fixtures tab restarts its own id sequence from 1),
+  hence `season` is kept alongside it.
+
+This used to be one wide tab with every guest's personal data copied onto
+every match row (and the match's own data copied back onto every guest
+row) - normalized so editing a guest (a typo'd DOB, a new email) fixes them
+everywhere they appear instead of on just the one row you happened to edit,
+and a match's own date/kickoff/competition is never stale on a guest row
+just because the fixture itself got corrected after the fact. If you're
+upgrading an existing sheet from the old wide schema, the app detects this
+itself (comparing against a fresh `guests` tab) and walks you through a
+one-time, in-app rebuild - see "Upgrading from the old wide schema" below.
 
 Also add a `guestSources` tab (also new - not in the seeded sheet) with
 header row: `id`, `slug`, `name`, `requiresInstagram`. Seed it with three
@@ -572,78 +593,21 @@ rows to start:
   future category (or a rename) can opt into the same behavior from
   Settings alone.
 
-- One row per guest **per match** - a guest added to three matches in the
-  same session gets three separate rows, each with its own `fixtureId`. This
-  is deliberate: it's what makes the CSV download directly forwardable (one
-  line per person per match), and it means a guest list is scoped to
-  exactly the match it says it's for, never shared across a batch of
-  matches picked together.
-- `competition` stores the competition's **slug** (`serie-a`, or a cup's own
-  slug), the same value cup fixtures store in their own `competition` column
-  (see `isSerieARow`) - not its display name. The CSV export resolves the
-  slug back to a human name (via the `competitions` tab) at download time,
-  so the sheet stays a stable key while the CSV stays readable.
-- `matchday`/`round` mirror the same split the fixtures tab itself uses - a
-  Serie A row gets `matchday`, a cup row gets `round`, never both.
-- `homeTeam`, `awayTeam`, `matchDate`, `kickoffTime` are copied in from the
-  fixture at the moment the guest is added, not looked up live - so the row
-  (and the CSV built from it) stays accurate even if that fixture's own date
-  or kickoff time is edited afterwards. `homeTeam`/`awayTeam` store the
-  club's **slug** (same convention as `competition` above, and as a
-  fixture's own `home`/`away` cells), not its display name - the CSV export
-  resolves it back to a human name at download time. `matchDate`/
-  `kickoffTime` are plain `"YYYY-MM-DD"`/`"HH:MM"` text, same as the
-  fixtures tab's own columns.
-  
-  Both kinds of value can end up wrong on a row: `homeTeam`/`awayTeam`
-  holding a display name instead of a slug (from before that was fixed), or
-  `matchDate`/`kickoffTime` holding a raw Excel/Sheets serial number (a
-  5-digit integer for a date, a `0.xxxx` decimal for a time) instead of
-  readable text - see `excelSerialToISODate`/`excelSerialToTime` in
-  `dateFormat.js`, which both `sheets.js` and `seasonFixtures.js` already
-  convert back on every fixtures read, and which `HospitalityPage.jsx`'s
-  own `fixedMatchDate`/`fixedKickoffTime` detect and convert the same way
-  for a guest row.
-
-  This isn't just an old-data problem: writing `matchDate`/`kickoffTime` to
-  `hospitalityGuests` via plain `valueInputOption=RAW` still came out
-  numeric for a *brand new* guest row added right now through the normal
-  "add guest" flow, confirmed by reading `userEnteredValue` straight off the
-  live cell - Sheets had recorded the value itself as a number, not RAW
-  honoring the literal string as documented. Changing the column's own
-  number format to Plain text (tried first, via a `repeatCell` request)
-  didn't stop it either. What does: write the value as a quoted formula
-  (`="2026-11-16"`) via `USER_ENTERED` instead of a literal via `RAW` - a
-  formula's result type is exactly what the formula says it is, so Sheets
-  has nothing left to "helpfully" reinterpret, unlike a bare literal value.
-  This is the same trick already used for an `=IMAGE("url")` field (see
-  `imageFormulaFields` below); `textFormulaFields` in `sheetTab.js` is the
-  generalized version, configured for `matchDate`/`kickoffTime` in
-  `hospitalityGuests.js`. `appendRow` keeps every *other* field as a plain
-  RAW write for the row's main insert and only sends the formula fields as
-  a small separate follow-up call - switching the whole row to
-  `USER_ENTERED` would let a leading `=` in some unrelated field (a name, a
-  handle) get evaluated as a real formula instead of staying literal text.
-
-  The Hospitality page shows a one-off "Fix now" banner (only while such
-  rows exist) that repairs whichever of the two problems (slug vs. name,
-  numeric vs. text) a row actually has and rewrites it in place, as the
-  same formula write described above, so it's no more vulnerable to being
-  silently reverted than a brand new row's own write is. The repair writes
-  the whole batch as one Sheets request (chunked at 200 rows) rather than
-  one request per row - a few-hundred-row batch sent as individual requests
-  reliably trips Sheets' own per-minute write quota partway through,
-  failing the back half with no obvious cause - then re-reads the tab
-  afterwards and reports how many rows are actually fixed in the sheet
-  itself, rather than trusting that a write call not throwing means it
-  stuck.
+- `hospitalityGuests` has one row per guest **per match** - a guest added
+  to three matches gets three separate join rows, each with its own
+  `fixtureId`, all pointing at the SAME `guests` row. A match's own
+  competition/matchday-or-round/home/away/date/kickoff are read from the
+  fixture itself (via `season`+`fixtureId`) wherever they're needed (the
+  on-screen list, the CSV export) - never copied onto the join row - so
+  correcting a fixture's date after the fact is never stale on a guest row
+  the way a denormalized copy would be.
 - `provinceOfBirth`/`cityOfBirth` and `provinceOfResidence`/`cityOfResidence`
-  are only ever filled in when the corresponding nation is Italy - blank
-  otherwise, since a comune/province pair only exists for a genuinely
-  Italian place.
+  on `guests` are only ever filled in when the corresponding nation is
+  Italy - blank otherwise, since a comune/province pair only exists for a
+  genuinely Italian place.
 - `source` stores the picked category's **slug** (see the `guestSources`
-  tab above), same slug-not-name convention as `competition`. Optional -
-  blank if no source was picked.
+  tab above), same slug-not-name convention as a fixture's own `competition`
+  cell. Optional - blank if no source was picked.
 - `instagramHandle` is only ever filled in when the picked source's
   `requiresInstagram` is true, and only the bare handle (no `@`, no
   `instagram.com/...` prefix - normalized on save regardless of how it was
@@ -653,9 +617,41 @@ rows to start:
   why it isn't in the download).
 - `email` is a plain optional field - no validation beyond the browser's own
   `type="email"` input hint.
-- `addedBy` is the signed-in Google account email of whoever entered that
-  guest - an audit trail, since this is the one tab in the whole app holding
-  real personal data.
+- `addedBy`/`createdAt` describe when/by whom this **person** was first
+  ever added (the signed-in Google account email, and a timestamp) - set
+  once, on their very first `guests` row, and never rewritten afterwards
+  just because they're reused for another match (see "Reuse a previous
+  guest" below).
+
+#### Upgrading from the old wide schema
+
+Versions of this app before the `guests`/`hospitalityGuests` split stored
+every guest's personal data AND every match's own data on one wide
+`hospitalityGuests` row (homeTeam/awayTeam/matchDate/kickoffTime copied in
+at add time, not looked up live). If you're upgrading an existing sheet,
+`useHospitalityGuests.jsx` detects this itself (any `hospitalityGuests` row
+missing a `guestId`) and the Hospitality page shows a one-time "Rebuild
+now" panel instead of the normal UI, blocking everything else until it's
+run - rendering the normal guest list against data in a shape the current
+code no longer understands would be worse than just not showing it.
+
+Running it (`migrateHospitality.js`):
+1. Groups every existing `hospitalityGuests` row by `firstName`+`lastName`+
+   `dateOfBirth` (same identity rule "Reuse a previous guest" already used) -
+   each group is one real person.
+2. Where a person's rows disagree on a personal field (a changed email, a
+   house move), the row with the latest `createdAt` wins - `addedBy`/
+   `createdAt` themselves instead come from that person's **earliest** row,
+   since those describe when they were first added, not corrected.
+3. Creates the `guests` tab (if it doesn't already exist) and bulk-inserts
+   one row per distinct person.
+4. Rewrites `hospitalityGuests` down to just `id`, `guestId`, `season`,
+   `fixtureId` for every original row.
+
+This is a one-time, one-way rewrite of the live sheet (clear-then-rewrite,
+not a reversible per-field update) - duplicate the spreadsheet first if you
+want a way back. It refuses to run a second time once every
+`hospitalityGuests` row already has a `guestId`.
 
 The Hospitality page shows **every** fixture across every competition in one
 flat list. A "Show past games" toggle in the header is off by default - any
@@ -716,23 +712,37 @@ below it (an accordion, not a checkbox-then-separate-list). Each one shows
 "X/Y" (`X` = guests already added to that match, `Y` = that club's
 `ticketsCount`) - going over `Y` is allowed (better to let you
 over-allocate than hard-block you), just flagged in red rather than green.
-A guest already added can be edited in place (their personal-info fields
-only - the match fields a row was created with never change) via the same
-form used to add one, or removed entirely. World nations are a small,
-static list bundled directly into the app; Italian comuni (~7,900 of them)
-are a much larger dataset loaded on demand only once this page is opened.
-Birth/residence is a single city search across the whole country - no
-separate province picker - and the matching province is filled in
-automatically from whichever comune gets picked (shown alongside it as
-"Comune (Province)").
+A guest already added can be edited in place via the same form used to add
+one, or removed entirely. Editing updates that person's **shared** `guests`
+row - since the same person is one row referenced from every match they're
+on, fixing a typo (or an email, a house move) here fixes it on every other
+match's guest list too, not just the one you happened to edit from.
+Removing only deletes this match's own join row - the person themselves
+stays on file (for "Reuse a previous guest" later) even if this was their
+only match. World nations are a small, static list bundled directly into
+the app; Italian comuni (~7,900 of them) are a much larger dataset loaded
+on demand only once this page is opened. Birth/residence is a single city
+search across the whole country - no separate province picker - and the
+matching province is filled in automatically from whichever comune gets
+picked (shown alongside it as "Comune (Province)").
+
+"Reuse a previous guest" searches every person in `guests` (deduped by
+construction - no name+DOB matching needed anymore) and prefills the whole
+form from them. Adding from there attaches the new match's join row to that
+SAME `guestId` - and if you then tweak any field before submitting (fixing
+a typo, a new email), that update lands on their shared record, propagating
+to every other match they're on too. Editing the name or date of birth
+instead is treated as "this is actually a different person" and detaches
+into a brand new `guests` row on submit, rather than overwriting someone
+else's record.
 
 Every match's own card can download a CSV of just its own guest list - the
 column layout is competition (name, not slug), matchday-or-round, date,
 kickoff, match (`home v away`), name, date of birth, then nation/city/
-province of birth and of residence - flattened and joined-free so the file
-is ready to forward by email as-is. Source, Instagram handle, and email are
-tracked and shown on-screen (see above) but deliberately left out of this
-download.
+province of birth and of residence, all resolved from the fixture and the
+guest's own `guests` row at download time - ready to forward by email
+as-is. Source, Instagram handle, and email are tracked and shown on-screen
+(see above) but deliberately left out of this download.
 
 ### Rolling over to a new season (promotion/relegation)
 

@@ -1,30 +1,37 @@
-import { useCallback, useEffect, useState } from 'react';
-import {
-  fetchHospitalityGuests,
-  appendHospitalityGuest,
-  updateHospitalityGuest,
-  batchUpdateHospitalityGuests,
-  forceHospitalityTextColumns,
-  deleteHospitalityGuest,
-} from './hospitalityGuests.js';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { fetchHospitalityGuests, appendHospitalityGuest, deleteHospitalityGuest } from './hospitalityGuests.js';
+import { fetchGuests, appendGuestRecord, updateGuestRecord } from './guests.js';
+import { isHospitalityMigrated, runHospitalityMigration } from './migrateHospitality.js';
 
 // Local to HospitalityPage (not a shared Context like ClubsProvider/
 // TeamSeasonsProvider) - guest data isn't needed anywhere else in the app,
-// so there's nothing to gain from making it globally available. Mirrors
-// useCupFixtures.js's own create/delete shape: callers pass an accessToken
-// they've already resolved via callWithReauth, this hook doesn't reach for
-// the session itself.
+// so there's nothing to gain from making it globally available.
+//
+// Two tabs feed this: `guests` (one row per real person - name, DOB,
+// nationality, contact info) and `hospitalityGuests` (one row per guest
+// PER MATCH - just guestId + season + fixtureId, a plain join row). `guests`
+// below is the joined view every caller actually wants: each match row
+// merged with that person's own data, keyed by the match row's own `id`
+// (used for edit/delete) while still carrying `guestId` (used to update the
+// shared person record).
 export function useHospitalityGuests() {
-  const [guests, setGuests] = useState([]);
+  const [joinRows, setJoinRows] = useState([]);
+  const [people, setPeople] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
+  const loadAll = useCallback(async () => {
+    const [joins, persons] = await Promise.all([fetchHospitalityGuests(), fetchGuests().catch(() => [])]);
+    setJoinRows(joins);
+    setPeople(persons);
+    return { joins, persons };
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
-    fetchHospitalityGuests()
-      .then((rows) => {
-        if (!cancelled) setGuests(rows);
-      })
+    setLoading(true);
+    setError(null);
+    loadAll()
       .catch((err) => {
         if (!cancelled) setError(err.message);
       })
@@ -34,101 +41,91 @@ export function useHospitalityGuests() {
     return () => {
       cancelled = true;
     };
+  }, [loadAll]);
+
+  // True once hospitalityGuests has been rebuilt into the join-row schema -
+  // false (and the page shows the one-time migration panel instead of the
+  // normal UI) for the old wide schema this app used before, where every
+  // row still carries its own copy of the guest's personal data instead of
+  // a guestId. Vacuously true for an empty tab - nothing there to migrate.
+  const needsMigration = joinRows.length > 0 && !isHospitalityMigrated(joinRows);
+
+  const peopleById = useMemo(() => new Map(people.map((p) => [p.id, p])), [people]);
+
+  const guests = useMemo(() => {
+    if (needsMigration) return [];
+    return joinRows.map((j) => {
+      const { id: _personRowId, ...personFields } = peopleById.get(j.guestId) ?? {};
+      return { ...personFields, ...j };
+    });
+  }, [joinRows, peopleById, needsMigration]);
+
+  // `guestId` set (an existing person picked via "Reuse a previous guest")
+  // updates that person's record with whatever's currently in the form -
+  // the point of normalizing is that fixing a typo while re-adding someone
+  // fixes it everywhere they appear, not just on this one match - then adds
+  // the join row. No guestId means a genuinely new person: create their
+  // record first, then the join row pointing at it.
+  const addGuestToMatch = useCallback(async ({ season, fixtureId, guestId, personalFields }, accessToken) => {
+    if (!accessToken) throw new Error('UNAUTHENTICATED');
+    let finalGuestId = guestId;
+    if (guestId) {
+      const { missingFields } = await updateGuestRecord(guestId, personalFields, accessToken);
+      const applied = { ...personalFields };
+      for (const f of missingFields ?? []) delete applied[f];
+      setPeople((prev) => prev.map((p) => (p.id === guestId ? { ...p, ...applied } : p)));
+    } else {
+      const { item } = await appendGuestRecord(personalFields, accessToken);
+      finalGuestId = item.id;
+      setPeople((prev) => [...prev, item]);
+    }
+    const { item: joinItem } = await appendHospitalityGuest({ season, fixtureId, guestId: finalGuestId }, accessToken);
+    setJoinRows((prev) => [...prev, joinItem]);
+    return finalGuestId;
   }, []);
 
-  const addGuest = useCallback(async (fields, accessToken) => {
+  // Used by "Edit" on a match's guest row - updates the shared person
+  // record, same missingFields-aware merge as addGuestToMatch's reuse path.
+  const updateGuestPerson = useCallback(async (guestId, fields, accessToken) => {
     if (!accessToken) throw new Error('UNAUTHENTICATED');
-    const { item } = await appendHospitalityGuest(fields, accessToken);
-    setGuests((prev) => [...prev, item]);
-    return item;
-  }, []);
-
-  // Only the guest's own personal-info fields are ever passed in here (see
-  // GuestForm's edit mode) - the match fields a row was created with
-  // (fixtureId, homeTeam, matchDate, ...) never change on an edit, so a
-  // plain client-side merge is accurate without refetching the row. (The
-  // legacy repair pass that DOES touch those match fields goes through
-  // batchUpdateGuests below, not this.)
-  //
-  // updateHospitalityGuest resolves without throwing even when a requested
-  // field's column header wasn't found - it just didn't write that one
-  // field, and says so via missingFields, so the other fields in the same
-  // write still apply. Merging every requested field into local state
-  // regardless would make the UI claim a field was saved when the sheet
-  // never actually got it.
-  const updateGuest = useCallback(async (id, fields, accessToken) => {
-    if (!accessToken) throw new Error('UNAUTHENTICATED');
-    const { missingFields } = await updateHospitalityGuest(id, fields, accessToken);
+    const { missingFields } = await updateGuestRecord(guestId, fields, accessToken);
     const missingHere = (missingFields ?? []).filter((f) => f in fields);
     const applied = { ...fields };
     for (const f of missingHere) delete applied[f];
-    setGuests((prev) => prev.map((g) => (g.id === id ? { ...g, ...applied } : g)));
+    setPeople((prev) => prev.map((p) => (p.id === guestId ? { ...p, ...applied } : p)));
     if (missingHere.length > 0) {
-      throw new Error(`Saved, but the hospitalityGuests sheet has no column header for: ${missingHere.join(', ')}.`);
+      throw new Error(`Saved, but the guests sheet has no column header for: ${missingHere.join(', ')}.`);
     }
   }, []);
 
-  // Bulk counterpart for a repair pass over many rows at once (see
-  // HospitalityPage's "Fix now" banner) - one Sheets request for the whole
-  // batch instead of one per row, since the latter reliably trips Sheets'
-  // per-minute write quota partway through a few hundred rows. Same
-  // missingFields-aware merge as updateGuest, per row.
-  const batchUpdateGuests = useCallback(async (updates, accessToken) => {
+  // Removes just this match's join row - the shared person record stays on
+  // file (they may be on other matches, or get reused later), even if this
+  // was their only one.
+  const removeGuestFromMatch = useCallback(async (joinRowId, accessToken) => {
     if (!accessToken) throw new Error('UNAUTHENTICATED');
-    const { results } = await batchUpdateHospitalityGuests(updates, accessToken);
-    const fieldsById = new Map(updates.map((u) => [u.id, u.fields]));
-    const resultById = new Map(results.map((r) => [r.id, r]));
-    setGuests((prev) =>
-      prev.map((g) => {
-        const fields = fieldsById.get(g.id);
-        if (!fields) return g;
-        const missingHere = resultById.get(g.id)?.missingFields ?? [];
-        const applied = { ...fields };
-        for (const f of missingHere) delete applied[f];
-        return { ...g, ...applied };
-      })
-    );
-    return results;
+    const rows = await deleteHospitalityGuest(joinRowId, accessToken);
+    setJoinRows(rows);
   }, []);
 
-  // Re-reads the tab from Sheets, replacing local state outright - used
-  // after a batch write to confirm, against the sheet itself rather than
-  // the optimistic local merge above, which rows actually stuck.
-  const refetch = useCallback(async () => {
-    const rows = await fetchHospitalityGuests();
-    setGuests(rows);
-    return rows;
-  }, []);
-
-  // One-time (but idempotent - safe to call every time) structural fix for
-  // matchDate/kickoffTime's inherited Date/Time column format, which
-  // silently re-coerces any RAW text write of those fields back into a
-  // numeric serial no matter how many times it's rewritten - see
-  // forceTextColumns in sheetTab.js. Needed before a value-level write of
-  // those fields has any chance of actually sticking.
-  const fixColumnFormats = useCallback(async (fields, accessToken) => {
-    if (!accessToken) throw new Error('UNAUTHENTICATED');
-    await forceHospitalityTextColumns(fields, accessToken);
-  }, []);
-
-  const removeGuest = useCallback(async (id, accessToken) => {
-    if (!accessToken) throw new Error('UNAUTHENTICATED');
-    // Deleting actually shifts every row below it up by one - the response
-    // is the freshly refetched, post-delete list, same as every other
-    // tab's deleteRow.
-    const rows = await deleteHospitalityGuest(id, accessToken);
-    setGuests(rows);
-  }, []);
+  const migrate = useCallback(
+    async (accessToken) => {
+      if (!accessToken) throw new Error('UNAUTHENTICATED');
+      const result = await runHospitalityMigration(accessToken);
+      await loadAll();
+      return result;
+    },
+    [loadAll]
+  );
 
   return {
     guests,
+    people,
     loading,
     error,
-    addGuest,
-    updateGuest,
-    batchUpdateGuests,
-    fixColumnFormats,
-    refetch,
-    removeGuest,
+    needsMigration,
+    addGuestToMatch,
+    updateGuestPerson,
+    removeGuestFromMatch,
+    migrate,
   };
 }
